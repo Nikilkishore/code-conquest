@@ -1,0 +1,205 @@
+{
+ "note": "Tournament maps. Play one with: python3 play_map.py <id> BOT1 BOT2. Same map + same bots = same game.",
+ "maps": [
+  {
+   "id": "m01",
+   "width": 36,
+   "height": 24,
+   "seed": 11,
+   "ore": 32590,
+   "rock_pct": 16.0,
+   "mines": 30,
+   "oil": 40
+  },
+  {
+   "id": "m02",
+   "width": 36,
+   "height": 24,
+   "seed": 36,
+   "ore": 32094,
+   "rock_pct": 35.0,
+   "mines": 20,
+   "oil": 60
+  },
+  {
+   "id": "m03",
+   "width": 40,
+   "height": 24,
+   "seed": 173,
+   "ore": 36968,
+   "rock_pct": 16.0,
+   "mines": 26,
+   "oil": 66
+  },
+  {
+   "id": "m04",
+   "width": 24,
+   "height": 40,
+   "seed": 68,
+   "ore": 41070,
+   "rock_pct": 16.0,
+   "mines": 24,
+   "oil": 50
+  },
+  {
+   "id": "m05",
+   "width": 24,
+   "height": 40,
+   "seed": 213,
+   "ore": 40396,
+   "rock_pct": 21.5,
+   "mines": 24,
+   "oil": 58
+  },
+  {
+   "id": "m06",
+   "width": 40,
+   "height": 24,
+   "seed": 129,
+   "ore": 41810,
+   "rock_pct": 21.9,
+   "mines": 38,
+   "oil": 52
+  },
+  {
+   "id": "m07",
+   "width": 40,
+   "height": 24,
+   "seed": 50,
+   "ore": 42542,
+   "rock_pct": 35.8,
+   "mines": 28,
+   "oil": 32
+  },
+  {
+   "id": "m08",
+   "width": 24,
+   "height": 40,
+   "seed": 152,
+   "ore": 35718,
+   "rock_pct": 39.6,
+   "mines": 24,
+   "oil": 36
+  },
+  {
+   "id": "m09",
+   "width": 32,
+   "height": 32,
+   "seed": 25,
+   "ore": 38034,
+   "rock_pct": 16.0,
+   "mines": 36,
+   "oil": 66
+  },
+  {
+   "id": "m10",
+   "width": 32,
+   "height": 32,
+   "seed": 44,
+   "ore": 43166,
+   "rock_pct": 18.8,
+   "mines": 28,
+   "oil": 64
+  },
+  {
+   "id": "m11",
+   "width": 32,
+   "height": 32,
+   "seed": 128,
+   "ore": 37806,
+   "rock_pct": 21.3,
+   "mines": 24,
+   "oil": 72
+  },
+  {
+   "id": "m12",
+   "width": 32,
+   "height": 32,
+   "seed": 94,
+   "ore": 47092,
+   "rock_pct": 23.2,
+   "mines": 36,
+   "oil": 48
+  },
+  {
+   "id": "m13",
+   "width": 32,
+   "height": 32,
+   "seed": 34,
+   "ore": 34792,
+   "rock_pct": 26.4,
+   "mines": 26,
+   "oil": 52
+  },
+  {
+   "id": "m14",
+   "width": 32,
+   "height": 32,
+   "seed": 165,
+   "ore": 36018,
+   "rock_pct": 39.3,
+   "mines": 22,
+   "oil": 36
+  },
+  {
+   "id": "m15",
+   "width": 28,
+   "height": 40,
+   "seed": 16,
+   "ore": 42326,
+   "rock_pct": 16.1,
+   "mines": 30,
+   "oil": 44
+  },
+  {
+   "id": "m16",
+   "width": 28,
+   "height": 40,
+   "seed": 42,
+   "ore": 44436,
+   "rock_pct": 35.4,
+   "mines": 24,
+   "oil": 44
+  },
+  {
+   "id": "m17",
+   "width": 44,
+   "height": 28,
+   "seed": 132,
+   "ore": 41290,
+   "rock_pct": 16.2,
+   "mines": 22,
+   "oil": 82
+  },
+  {
+   "id": "m18",
+   "width": 44,
+   "height": 28,
+   "seed": 127,
+   "ore": 41386,
+   "rock_pct": 34.6,
+   "mines": 22,
+   "oil": 90
+  },
+  {
+   "id": "m19",
+   "width": 48,
+   "height": 32,
+   "seed": 82,
+   "ore": 43312,
+   "rock_pct": 16.4,
+   "mines": 38,
+   "oil": 76
+  },
+  {
+   "id": "m20",
+   "width": 48,
+   "height": 32,
+   "seed": 213,
+   "ore": 50304,
+   "rock_pct": 29.3,
+   "mines": 34,
+   "oil": 58
+  }
+ ]
+}
