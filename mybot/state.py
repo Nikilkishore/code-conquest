@@ -141,6 +141,12 @@ class GameState:
     def is_visible_now(self, idx: int) -> bool:
         return self.last_seen[idx] == self.turn
 
+    def is_mapped_portal(self, idx: int) -> bool:
+        return idx in self.portals_idx
+
+    def is_unmapped_portal(self, idx: int) -> bool:
+        return idx in self.known_portal_tiles and idx not in self.portals_idx
+
     def orbit_idxs(self, x: int, y: int) -> Tuple[int, ...]:
         """Return symmetric map indices matching game.hpp orbit(x, y)."""
         w1, h1 = self.W - 1, self.H - 1
@@ -177,34 +183,46 @@ class GameState:
             return self.cfg["spawn_cost"]
         return self.cfg[f"{cls.lower()}_cost"]
 
-    def max_hp(self, cls: str, player: Optional[int] = None) -> int:
+    def max_hp(
+        self, cls: str, player: Optional[int] = None, levels: Optional[Dict[str, int]] = None
+    ) -> int:
         p = self.me if player is None else player
-        lv = self.players[p].levels["ARMOR"]
+        lv = (self.players[p].levels if levels is None else levels)["ARMOR"]
         return max(1, (self.cfg["base_hp"] + self.cfg["up_hp"] * lv) * self.class_stat(cls, "hp") // 100)
 
-    def cargo_cap(self, cls: str, player: Optional[int] = None) -> int:
+    def cargo_cap(
+        self, cls: str, player: Optional[int] = None, levels: Optional[Dict[str, int]] = None
+    ) -> int:
         p = self.me if player is None else player
-        lv = self.players[p].levels["CARGO"]
+        lv = (self.players[p].levels if levels is None else levels)["CARGO"]
         return (self.cfg["base_cargo"] + self.cfg["up_cargo"] * lv) * self.class_stat(cls, "cargo") // 100
 
-    def mine_rate(self, cls: str, player: Optional[int] = None) -> int:
+    def mine_rate(
+        self, cls: str, player: Optional[int] = None, levels: Optional[Dict[str, int]] = None
+    ) -> int:
         p = self.me if player is None else player
-        lv = self.players[p].levels["DRILL"]
+        lv = (self.players[p].levels if levels is None else levels)["DRILL"]
         return (self.cfg["base_mine"] + self.cfg["up_mine"] * lv) * self.class_stat(cls, "mine") // 100
 
-    def attack_dmg(self, cls: str, player: Optional[int] = None) -> int:
+    def attack_dmg(
+        self, cls: str, player: Optional[int] = None, levels: Optional[Dict[str, int]] = None
+    ) -> int:
         p = self.me if player is None else player
-        lv = self.players[p].levels["WEAPON"]
+        lv = (self.players[p].levels if levels is None else levels)["WEAPON"]
         return (self.cfg["base_attack"] + self.cfg["up_attack"] * lv) * self.class_stat(cls, "attack") // 100
 
-    def vision_radius(self, cls: str, player: Optional[int] = None) -> int:
+    def vision_radius(
+        self, cls: str, player: Optional[int] = None, levels: Optional[Dict[str, int]] = None
+    ) -> int:
         p = self.me if player is None else player
-        lv = self.players[p].levels["SENSOR"]
+        lv = (self.players[p].levels if levels is None else levels)["SENSOR"]
         return self.cfg["base_vision"] + self.cfg["up_vision"] * lv + self.class_stat(cls, "vision")
 
-    def sense_radius(self, cls: str, player: Optional[int] = None) -> int:
+    def sense_radius(
+        self, cls: str, player: Optional[int] = None, levels: Optional[Dict[str, int]] = None
+    ) -> int:
         p = self.me if player is None else player
-        lv = self.players[p].levels["SENSOR"]
+        lv = (self.players[p].levels if levels is None else levels)["SENSOR"]
         return self.cfg["base_sense"] + self.cfg["up_sense"] * lv + self.class_stat(cls, "sense")
 
     # ------------------------------------------------------------------ turn update

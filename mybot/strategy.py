@@ -201,10 +201,13 @@ def _pick_spawn_class(
 
 
 def decide(state: GameState, strat: StrategyState) -> List[str]:
-    """Compute all commands for the current turn."""
-    bank = state.players[state.me].bank
+    """Compute all commands for the current turn, synchronized with engine turn resolution."""
+    start_bank = state.players[state.me].bank
     coord = MoveCoordinator(state)
     home_dist = compute_home_dist_map(state)
+    # Conservative fog-aware return distance: penalizes unknown '?' tiles (+2 turns) so loaded rovers
+    # head home early enough to absorb hidden rock detours before max_turns.
+    conservative_home_dist = compute_home_dist_map(state, unknown_penalty=2)
 
     deposit_r = state.cfg["deposit_range"]
     attack_r = state.cfg["attack_range"]
@@ -225,28 +228,51 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
         e for e in state.enemies if state.manhattan_idx(e.idx, state.home_idx) <= 7
     ]
 
-    # ------------------------------------------------------------------ 1. Upgrade planning
+    # ------------------------------------------------------------------ 1. Upgrade planning (Step 1)
+    # Upgrades resolve BEFORE combat, movement, mining, transfers, deposits, and spawns.
+    effective_levels: Dict[str, int] = dict(state.players[state.me].levels)
     team_cmds: List[str] = []
     up_to_buy, hold_for_upgrade = _pick_upgrade(
-        state, bank, n_std, n_miner, n_carrier, len(enemies_near_home)
+        state, start_bank, n_std, n_miner, n_carrier, len(enemies_near_home)
     )
+    up_cost = 0
     if up_to_buy is not None:
-        up_cost = state.upgrade_cost(state.level(up_to_buy) + 1)
-        if bank >= up_cost:
+        cand_cost = state.upgrade_cost(effective_levels[up_to_buy] + 1)
+        if start_bank >= cand_cost:
             team_cmds.append(f"U {up_to_buy}")
-            bank -= up_cost
+            up_cost = cand_cost
+            effective_levels[up_to_buy] += 1
             strat.last_upgrade_turn = state.turn
 
-    # ------------------------------------------------------------------ 2. Threat map for non-combatants
-    danger_cells: Set[int] = set()
-    for e in state.enemies:
-        e_dmg = state.attack_dmg(e.cls, e.owner)
-        if e.cls == "STANDARD" or e_dmg >= 15:
-            danger_cells.add(e.idx)
-            for _, nb in state.neighbors[e.idx]:
-                danger_cells.add(nb)
+    bank_after_upgrade = start_bank - up_cost
 
-    # ------------------------------------------------------------------ 3. Focus-fire combat (before movement!)
+    # Post-upgrade effective stat helpers (without mutating raw GameState)
+    def eff_level(name: str) -> int:
+        return effective_levels[name]
+
+    def eff_max_hp(cls: str) -> int:
+        return state.max_hp(cls, levels=effective_levels)
+
+    def eff_cargo_cap(cls: str) -> int:
+        return state.cargo_cap(cls, levels=effective_levels)
+
+    def eff_mine_rate(cls: str) -> int:
+        return state.mine_rate(cls, levels=effective_levels)
+
+    def eff_attack_dmg(cls: str) -> int:
+        return state.attack_dmg(cls, levels=effective_levels)
+
+    # Effective rover HP accounts for ARMOR heal applied at Step 1
+    armor_heal_by_cls: Dict[str, int] = {}
+    if up_to_buy == "ARMOR":
+        up_hp = state.cfg["up_hp"]
+        for c_name in ("STANDARD", "MINER", "CARRIER", "SCOUT"):
+            armor_heal_by_cls[c_name] = up_hp * state.class_stat(c_name, "hp") // 100
+    eff_hp: Dict[int, int] = {
+        r.id: r.hp + armor_heal_by_cls.get(r.cls, 0) for r in state.my_rovers
+    }
+
+    # ------------------------------------------------------------------ 2. Focus-fire combat (Step 2, before movement!)
     enemy_rem_hp: Dict[int, int] = {e.id: e.hp for e in state.enemies}
     adj_allies_of_enemy: Dict[int, List[Rover]] = {e.id: [] for e in state.enemies}
     adj_enemies_of_ally: Dict[int, List[Rover]] = {}
@@ -258,7 +284,6 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
             for e in adj_e:
                 adj_allies_of_enemy[e.id].append(r)
 
-    # First pass: secure guaranteed kills on highest-value targets without overkill
     def enemy_value(e: Rover) -> float:
         return state.class_cost(e.cls) * bounty_pct / 100.0 + e.cargo + (35.0 if e.cls == "STANDARD" else 10.0)
 
@@ -266,7 +291,7 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
         (
             e
             for e in state.enemies
-            if sum(state.attack_dmg(a.cls) for a in adj_allies_of_enemy[e.id]) >= e.hp
+            if sum(eff_attack_dmg(a.cls) for a in adj_allies_of_enemy[e.id]) >= e.hp
         ),
         key=lambda e: (-enemy_value(e), e.hp, e.id),
     )
@@ -274,21 +299,20 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
     for e in killable_candidates:
         if enemy_rem_hp[e.id] <= 0:
             continue
-        # Available adjacent allies sorted: STANDARDs & stuck first, then lowest cargo
         avail = [
             a
             for a in adj_allies_of_enemy[e.id]
             if a.id not in coord.anchored and a.id not in coord.commands
         ]
         avail.sort(key=lambda a: (0 if a.cls == "STANDARD" else (1 if a.stuck else 2), a.cargo, a.id))
-        potential = sum(state.attack_dmg(a.cls) for a in avail)
+        potential = sum(eff_attack_dmg(a.cls) for a in avail)
         if potential < enemy_rem_hp[e.id]:
             continue
         for a in avail:
             if enemy_rem_hp[e.id] <= 0:
                 break
             coord.anchor_rover(a, f"A {a.id} {e.id}")
-            enemy_rem_hp[e.id] -= state.attack_dmg(a.cls)
+            enemy_rem_hp[e.id] -= eff_attack_dmg(a.cls)
 
     # Second pass: remaining STANDARDs (and stuck rovers) adjacent to live enemies attack best target
     for r in state.my_rovers:
@@ -300,14 +324,30 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
         if r.cls == "STANDARD" or r.stuck:
             target = min(adj_e, key=lambda e: (enemy_rem_hp[e.id], -enemy_value(e), e.id))
             coord.anchor_rover(r, f"A {r.id} {target.id}")
-            enemy_rem_hp[target.id] -= state.attack_dmg(r.cls)
+            enemy_rem_hp[target.id] -= eff_attack_dmg(r.cls)
+
+    # Release tiles of enemies predicted dead at Step 2 so allies can enter them in Step 3
+    dead_enemy_idxs: Set[int] = {
+        e.idx for e in state.enemies if enemy_rem_hp[e.id] <= 0
+    }
+    coord.release_enemy_cells(dead_enemy_idxs)
+
+    # Threat map built from SURVIVING enemies only
+    danger_cells: Set[int] = set()
+    surviving_enemies = [e for e in state.enemies if enemy_rem_hp[e.id] > 0]
+    for e in surviving_enemies:
+        e_dmg = state.attack_dmg(e.cls, e.owner)
+        if e.cls == "STANDARD" or e_dmg >= 15:
+            danger_cells.add(e.idx)
+            for _, nb in state.neighbors[e.idx]:
+                danger_cells.add(nb)
 
     # Handle remaining stuck rovers (cannot move)
     for r in state.my_rovers:
         if r.id in coord.anchored or r.id in coord.commands or not r.stuck:
             continue
-        room = state.cargo_cap(r.cls) - r.cargo
-        if room > 0 and state.mine_rate(r.cls) > 0 and state.ore[r.idx] > 0:
+        room = eff_cargo_cap(r.cls) - r.cargo
+        if room > 0 and eff_mine_rate(r.cls) > 0 and state.ore[r.idx] > 0:
             coord.anchor_rover(r, f"X {r.id}")
         else:
             coord.anchor_rover(r)
@@ -325,14 +365,15 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
     def is_returning_early(r: Rover) -> bool:
         if r.cargo <= 0:
             return False
-        cap = state.cargo_cap(r.cls)
+        cap = eff_cargo_cap(r.cls)
         hd = home_dist[r.idx]
-        if hd < 10**8 and hd >= turns_left - 4:
+        c_hd = conservative_home_dist[r.idx]
+        if c_hd < 10**8 and c_hd >= turns_left - 4:
             return True
         if r.cls == "CARRIER":
             return r.cargo >= cap * 2 // 3 or (r.cargo >= 90 and hd <= 8)
         if r.cls == "MINER":
-            return (cap - r.cargo) < state.mine_rate("MINER")
+            return (cap - r.cargo) < eff_mine_rate("MINER")
         if r.cls == "STANDARD":
             return (cap - r.cargo) <= 0 or (r.cargo >= cap * 2 // 3 and hd <= 6)
         if r.cls == "SCOUT":
@@ -353,21 +394,25 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
         )
     )
 
-    # Track Carrier projected cargo, deposit-relay room & target assignments
+    # Track Carrier projected cargo, deposit-relay room (accounting for tile coins picked up at Step 5)
+    carrier_cap = eff_cargo_cap("CARRIER")
+    miner_rate = eff_mine_rate("MINER")
+    miner_cap = eff_cargo_cap("MINER")
+
     carrier_room: Dict[int, int] = {
-        r.id: state.cargo_cap("CARRIER") - r.cargo
+        r.id: max(0, carrier_cap - r.cargo - (state.coins[r.idx] if state.is_visible_now(r.idx) else 0))
         for r in state.my_rovers
         if r.cls == "CARRIER"
     }
     relay_room: Dict[int, int] = {
-        r.id: state.cargo_cap(r.cls) - r.cargo
+        r.id: max(0, eff_cargo_cap(r.cls) - r.cargo - (state.coins[r.idx] if state.is_visible_now(r.idx) else 0))
         for r in state.my_rovers
     }
+    # Track explicit transfers committed in Step 7 (giver_id, receiver_id, amount)
+    committed_transfers: List[Tuple[int, int, int]] = []
     claimed_targets: Set[int] = set()
     assigned_miners_to_carriers: Set[int] = set()
-    miner_rate = state.mine_rate("MINER")
-    miner_cap = state.cargo_cap("MINER")
-    carrier_cap = state.cargo_cap("CARRIER")
+    scan_spend = 0
 
     # Precompute enemy vaults worth raiding
     raidable_vaults = [
@@ -390,7 +435,7 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
         )
         return allies - enemies
 
-    # Helper: transfer cargo to an adjacent staying deposit-range ally
+    # Helper: transfer cargo to an adjacent staying deposit-range ally with explicit amount
     def try_deposit_relay(r: Rover) -> bool:
         if r.cargo <= 0:
             return False
@@ -406,18 +451,22 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
                 a_room = relay_room.get(a.id, 0)
                 if a_room >= min(r.cargo, 15):
                     given = min(r.cargo, a_room)
+                    if given <= 0:
+                        continue
                     relay_room[a.id] -= given
                     if a.id in carrier_room:
                         carrier_room[a.id] = max(0, carrier_room[a.id] - given)
-                    coord.anchor_rover(r, f"T {r.id} {a.id}", allow_yield=False)
+                    coord.anchor_rover(r, f"T {r.id} {a.id} {given}", allow_yield=False)
+                    committed_transfers.append((r.id, a.id, given))
                     return True
         return False
 
     for r in pending:
         if r.id in coord.anchored or r.id in coord.commands:
             continue
-        cap = state.cargo_cap(r.cls)
+        cap = eff_cargo_cap(r.cls)
         room = cap - r.cargo
+        r_hp = eff_hp[r.id]
         h_dist = home_dist[r.idx]
         use_danger = danger_cells if r.cls != "STANDARD" else None
 
@@ -433,8 +482,9 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
             if res is not None and res[0] > 0:
                 continue
 
-        # Endgame deposit deadline: bring ALL cargo home with a 4-turn traffic buffer before max_turns
-        if r.cargo > 0 and h_dist < 10**8 and h_dist >= turns_left - 4:
+        # Endgame deposit deadline: use conservative fog-aware return distance with 4-turn traffic buffer
+        c_h_dist = conservative_home_dist[r.idx]
+        if r.cargo > 0 and c_h_dist < 10**8 and c_h_dist >= turns_left - 4:
             if state.manhattan_idx(r.idx, state.home_idx) <= deposit_r:
                 coord.anchor_rover(r)
                 continue
@@ -487,10 +537,10 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
                     d_est = state.manhattan_idx(r.idx, e.idx)
                     if d_est > 14:
                         continue
-                    if state.turret_danger[e.idx] and r.hp <= turret_dmg * 4:
+                    if state.turret_danger[e.idx] and r_hp <= turret_dmg * 4:
                         continue
                     bal = local_balance(e.idx, radius=3)
-                    if e.cls == "STANDARD" and bal < -1 and r.hp < e.hp:
+                    if e.cls == "STANDARD" and bal < -1 and r_hp < e.hp:
                         continue
                     sc = (enemy_value(e) + (25.0 if bal >= 0 else -15.0)) / (d_est + 1.5)
                     if sc > best_e_score:
@@ -502,15 +552,15 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
                         continue
 
             # 4. Opportunistic enemy vault raid (when healthy and room >= raid_rate)
-            if raidable_vaults and r.hp >= turret_dmg * 5 + 15 and room >= raid_rate:
+            if raidable_vaults and r_hp >= turret_dmg * 5 + 15 and room >= raid_rate:
                 _, ev_idx, ev_bank = max(raidable_vaults, key=lambda x: x[2])
                 ev_dist = state.manhattan_idx(r.idx, ev_idx)
                 defenders = sum(
-                    1 for e in state.enemies if state.manhattan_idx(e.idx, ev_idx) <= 4
+                    1 for e in surviving_enemies if state.manhattan_idx(e.idx, ev_idx) <= 4
                 )
                 if ev_idx == r.idx:
                     # Standing on enemy vault: stay and raid until HP or cargo limit
-                    if r.hp > turret_dmg * 3 + 10 and room >= raid_rate and ev_bank >= raid_rate:
+                    if r_hp > turret_dmg * 3 + 10 and room >= raid_rate and ev_bank >= raid_rate:
                         coord.anchor_rover(r)
                         continue
                     else:
@@ -521,13 +571,13 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
                         )
                         if res is not None:
                             continue
-                elif ev_dist <= 10 and defenders <= 1 and (r.hp > turret_dmg * 4 + 20):
+                elif ev_dist <= 10 and defenders <= 1 and (r_hp > turret_dmg * 4 + 20):
                     cost = coord.move_to_target(r, ev_idx, avoid_turrets=False)
                     if cost is not None:
                         continue
 
             # If currently inside enemy turret danger with low HP, get out!
-            if state.turret_danger[r.idx] and r.hp <= turret_dmg * 4:
+            if state.turret_danger[r.idx] and r_hp <= turret_dmg * 4:
                 res = coord.move_along_goal(
                     r, lambda i: not state.turret_danger[i], avoid_turrets=False, max_cost=5
                 )
@@ -610,10 +660,12 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
                     if best_c is not None:
                         coord.anchor_rover(best_c, allow_yield=False)
                         given = min(r.cargo, carrier_room[best_c.id])
-                        carrier_room[best_c.id] -= given
-                        relay_room[best_c.id] = max(0, relay_room.get(best_c.id, 0) - given)
-                        coord.anchor_rover(r, f"T {r.id} {best_c.id}", allow_yield=False)
-                        continue
+                        if given > 0:
+                            carrier_room[best_c.id] -= given
+                            relay_room[best_c.id] = max(0, relay_room.get(best_c.id, 0) - given)
+                            coord.anchor_rover(r, f"T {r.id} {best_c.id} {given}", allow_yield=False)
+                            committed_transfers.append((r.id, best_c.id, given))
+                            continue
 
             # 2. If full (or can't mine meaningfully), return home (unless a Carrier is 1-2 steps away)
             if room < miner_rate and r.cargo > 0:
@@ -721,18 +773,20 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
                     continue
 
             # Strategic mine scan ONLY before SENSOR 1 is researched, near contested center/chokes
+            # Use engine's exact squared Euclidean in_radius check (dx*dx + dy*dy <= r*r + r)
+            scan_r2 = scan_radius * scan_radius + scan_radius
             if (
-                state.level("SENSOR") == 0
+                eff_level("SENSOR") == 0
                 and state.turn - state.last_scan_turn >= 18
-                and bank >= scan_cost + 140
+                and (bank_after_upgrade - scan_spend) >= scan_cost + 140
                 and state.manhattan_idx(r.idx, state.home_idx) >= 6
                 and all(
-                    state.manhattan_xy((r.x, r.y), sc_xy) > scan_radius
-                    for sc_xy in state.scanned_centers
+                    (r.x - sc_x) * (r.x - sc_x) + (r.y - sc_y) * (r.y - sc_y) > scan_r2
+                    for sc_x, sc_y in state.scanned_centers
                 )
             ):
                 coord.anchor_rover(r, f"R {r.id}")
-                bank -= scan_cost
+                scan_spend += scan_cost
                 state.last_scan_turn = state.turn
                 state.scanned_centers.append((r.x, r.y))
                 continue
@@ -754,13 +808,18 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
                     claimed_targets.add(res[1])
                     continue
 
-            # Discover unlinked portals 'P'
-            unlinked_p = [p for p in state.known_portal_tiles if p not in state.portals_idx and not state.turret_danger[p]]
-            if unlinked_p:
+            # Discover unlinked portals 'P' (deliberate exploration only; avoid carrying cargo into unknown exit)
+            unlinked_p = [
+                p
+                for p in state.known_portal_tiles
+                if p not in state.portals_idx and not state.turret_danger[p]
+            ]
+            if unlinked_p and r.cargo == 0:
                 p_set = set(unlinked_p)
                 res = coord.move_along_goal(
                     r,
                     lambda i: i in p_set and i not in claimed_targets,
+                    allow_unmapped_portals=True,
                     avoid_turrets=True,
                     danger_cells=use_danger,
                     max_cost=14,
@@ -804,8 +863,8 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
 
         # ---------------- CARRIER ----------------
         if r.cls == "CARRIER":
-            c_used = state.cargo_cap("CARRIER") - carrier_room.get(r.id, room)
-            c_room = state.cargo_cap("CARRIER") - c_used
+            c_used = carrier_cap - carrier_room.get(r.id, room)
+            c_room = carrier_cap - c_used
 
             active_miners = [
                 m for m in state.my_rovers if m.cls == "MINER" and (m.cargo > 0 or state.ore[m.idx] > 0)
@@ -893,13 +952,42 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
     # Finalize and validate all movement commands (exact engine mirror)
     move_and_action_cmds, vault_clear, final_pos = coord.finalize_and_validate(home_dist)
 
-    # Bucket-brigade relay: if any loaded returning rover stayed stuck/bounced in a choke,
-    # pass cargo forward to an idle/moving ally strictly closer to home (using exact post-move positions!)
-    extra_relays: List[str] = []
+    # Simulate Step 5 (coins on visible tiles) + Step 6 (mining) + Step 7 (transfers in ascending giver ID order)
+    proj_cargo: Dict[int, int] = {}
     for r in state.my_rovers:
+        c = r.cargo
+        cap_r = eff_cargo_cap(r.cls)
+        pos = final_pos[r.id]
+        # Step 5: coins picked up on final_pos (only count currently visible coins)
+        if state.is_visible_now(pos) and state.coins[pos] > 0:
+            c += min(state.coins[pos], cap_r - c)
+        # Step 6: mining
+        if coord.commands.get(r.id, "").startswith("X "):
+            rate_r = eff_mine_rate(r.cls)
+            c += min(rate_r, state.ore[pos], cap_r - c)
+        proj_cargo[r.id] = c
+
+    # Apply already-committed transfers in ascending giver ID order
+    for g_id, t_id, amt in sorted(committed_transfers, key=lambda x: x[0]):
+        actual = min(amt, proj_cargo[g_id], eff_cargo_cap(state.rover_by_id[t_id].cls) - proj_cargo[t_id])
+        if actual > 0:
+            proj_cargo[g_id] -= actual
+            proj_cargo[t_id] += actual
+            coord.commands[g_id] = f"T {g_id} {t_id} {actual}"
+        else:
+            coord.commands.pop(g_id, None)
+
+    # Bucket-brigade relay in strictly ascending giver ID order:
+    # if any loaded returning rover stayed stuck/bounced in a choke, pass cargo forward
+    # to an ally strictly closer to home (using exact post-move positions and projected cargo!).
+    extra_relays = False
+    for r in sorted(state.my_rovers, key=lambda rv: rv.id):
         if r.id in coord.commands or r.cargo <= 0:
             continue
-        if not (is_returning_early(r) or (home_dist[r.idx] < 10**8 and home_dist[r.idx] >= turns_left - 5)):
+        if not (
+            is_returning_early(r)
+            or (conservative_home_dist[r.idx] < 10**8 and conservative_home_dist[r.idx] >= turns_left - 5)
+        ):
             continue
         r_pos = final_pos[r.id]
         r_hd = home_dist[r_pos]
@@ -912,34 +1000,56 @@ def decide(state: GameState, strat: StrategyState) -> List[str]:
             if a_cmd.startswith(("X ", "T ", "A ", "R ")):
                 continue
             a_pos = final_pos[a.id]
+            if state.is_unmapped_portal(a_pos):
+                continue
             if state.manhattan_idx(r_pos, a_pos) > transfer_r:
                 continue
             a_hd = home_dist[a_pos]
             if a_hd >= best_hd:
                 continue
-            eff_room = relay_room.get(a.id, 0) - state.coins[a_pos]
+            eff_room = eff_cargo_cap(a.cls) - proj_cargo[a.id]
             if eff_room >= min(r.cargo, 20):
                 best_hd = a_hd
                 best_a = a
         if best_a is not None:
-            given = min(r.cargo, max(0, relay_room[best_a.id] - state.coins[final_pos[best_a.id]]))
-            relay_room[best_a.id] -= given
-            coord.commands[r.id] = f"T {r.id} {best_a.id}"
-            extra_relays.append(coord.commands[r.id])
+            given = min(r.cargo, eff_cargo_cap(best_a.cls) - proj_cargo[best_a.id])
+            if given > 0:
+                proj_cargo[r.id] -= given
+                proj_cargo[best_a.id] += given
+                coord.commands[r.id] = f"T {r.id} {best_a.id} {given}"
+                extra_relays = True
 
-    if extra_relays:
+    if extra_relays or committed_transfers:
         move_and_action_cmds = [coord.commands[r.id] for r in state.my_rovers if r.id in coord.commands]
 
-    # ------------------------------------------------------------------ 5. Spawn decision
+    # ------------------------------------------------------------------ 5. Phase-aware bank & Spawn decision (Step 10)
+    # Deposits resolve at Step 9 (after Step 2 combat and Step 8 vault turrets) BEFORE Step 10 spawns.
+    bank_after_scans = bank_after_upgrade - scan_spend
+    expected_same_turn_deposits = 0
+    for r in state.my_rovers:
+        pos = final_pos[r.id]
+        if proj_cargo[r.id] <= 0 or state.manhattan_idx(pos, state.home_idx) > deposit_r:
+            continue
+        # Conservatively deduct potential Step 2 damage from surviving adj enemies & Step 8 turrets
+        adj_enemy_dmg = sum(
+            state.attack_dmg(e.cls, e.owner)
+            for e in surviving_enemies
+            if state.manhattan_idx(r.idx, e.idx) <= attack_r
+        )
+        turret_hit = turret_dmg if state.turret_danger[pos] else 0
+        if eff_hp[r.id] > adj_enemy_dmg + turret_hit:
+            expected_same_turn_deposits += proj_cargo[r.id]
+
+    bank_after_deposits = bank_after_scans + expected_same_turn_deposits
+
     if vault_clear and not hold_for_upgrade:
         want = _pick_spawn_class(
-            state, bank, n_std, n_miner, n_carrier, n_scout, len(enemies_near_home)
+            state, bank_after_deposits, n_std, n_miner, n_carrier, n_scout, len(enemies_near_home)
         )
         if want is not None:
             w_cost = state.class_cost(want)
-            if bank >= w_cost:
+            if bank_after_deposits >= w_cost:
                 team_cmds.append(f"S {want}")
-                bank -= w_cost
                 strat.spawned_count += 1
 
     return team_cmds + move_and_action_cmds
