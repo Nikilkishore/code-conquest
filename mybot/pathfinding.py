@@ -7,18 +7,19 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from state import GameState, Rover
 
 
-def compute_home_dist_map(
+def compute_vault_dist_map(
     state: GameState,
+    vault_xy: Tuple[int, int],
+    radius: Optional[int] = None,
     allow_mines: bool = False,
     mine_penalty: int = 100,
     unknown_penalty: int = 0,
 ) -> List[int]:
-    """Reverse Dijkstra from all tiles within deposit_range of our vault.
+    """Reverse Dijkstra from all tiles within `radius` (default deposit_range) of `vault_xy`.
 
     Returns a list `dist[idx]` with the minimum turn-cost from `idx` to
-    reach deposit range of `state.home_idx`, accounting for oil (+1 turn),
-    known portal shortcuts, and optional `unknown_penalty` on '?' fog tiles.
-    Unreachable cells have value `10**9`.
+    reach `vault_xy`, accounting for oil (+1 turn), known portal shortcuts,
+    and optional `unknown_penalty` on '?' fog tiles. Unreachable cells have value `10**9`.
     """
     INF = 10**9
     n = state.N
@@ -27,8 +28,8 @@ def compute_home_dist_map(
     neighbors = state.neighbors
     portals_idx = state.portals_idx
     known_portals = state.known_portal_tiles
-    dr = state.cfg.get("deposit_range", 1)
-    hx, hy = state.home_xy
+    dr = state.cfg.get("deposit_range", 1) if radius is None else radius
+    hx, hy = vault_xy
 
     pq: List[Tuple[int, int]] = []
     for dy in range(-dr, dr + 1):
@@ -73,6 +74,23 @@ def compute_home_dist_map(
                     heapq.heappush(pq, (nd, u))
 
     return dist
+
+
+def compute_home_dist_map(
+    state: GameState,
+    allow_mines: bool = False,
+    mine_penalty: int = 100,
+    unknown_penalty: int = 0,
+) -> List[int]:
+    """Reverse Dijkstra from all tiles within deposit_range of our vault."""
+    return compute_vault_dist_map(
+        state,
+        state.home_xy,
+        radius=None,
+        allow_mines=allow_mines,
+        mine_penalty=mine_penalty,
+        unknown_penalty=unknown_penalty,
+    )
 
 
 def find_best_goal(

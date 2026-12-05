@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import time
+import traceback
 from typing import Dict, List, Tuple
 
 from state import GameState
@@ -91,6 +92,27 @@ def read_and_update_turn(state: GameState) -> None:
     state.update_turn(turn, players_raw, rovers_raw, cells_raw, portals_raw, warnings)
 
 
+def _fallback_cmds(state: GameState) -> List[str]:
+    """Minimal safe fallback if decide() raises: clear vault and spawn if affordable."""
+    cmds: List[str] = []
+    occupied = {r.idx for r in state.my_rovers} | {e.idx for e in state.enemies}
+    vault_clear = state.home_idx not in occupied
+    home_r = state.my_at.get(state.home_idx)
+    if home_r is not None and not home_r.stuck:
+        for d_char, adj in state.neighbors[state.home_idx]:
+            if state.tile[adj] not in ("#", "H") and adj not in occupied:
+                cmds.append(f"M {home_r.id} {d_char}")
+                vault_clear = True
+                break
+    if vault_clear and len(state.my_rovers) < state.cfg["max_rovers"]:
+        bank = state.players[state.me].bank
+        for cls_name in ("STANDARD", "MINER"):
+            if bank >= state.class_cost(cls_name):
+                cmds.append(f"S {cls_name}")
+                break
+    return cmds
+
+
 def main() -> None:
     state = parse_init()
     strat = StrategyState()
@@ -107,8 +129,8 @@ def main() -> None:
         try:
             cmds = decide(state, strat)
         except Exception as exc:
-            log(f"[turn {state.turn}] exception: {exc!r}")
-            cmds = []
+            log(f"[turn {state.turn}] exception: {exc!r}\n{traceback.format_exc()}")
+            cmds = _fallback_cmds(state)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if elapsed_ms > max_ms:
             max_ms = elapsed_ms

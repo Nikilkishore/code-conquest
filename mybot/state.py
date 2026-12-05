@@ -94,6 +94,8 @@ class GameState:
         self.sym_ore: List[int] = [0] * self.N  # symmetric ore estimate for unseen tiles
         self.coins: List[int] = [0] * self.N
         self.last_seen: List[int] = [-1] * self.N
+        self.mine: bytearray = bytearray(self.N)
+        self.has_seen_mine: bool = False
 
         # Portal memory
         self.portals_idx: Dict[int, int] = {}
@@ -225,6 +227,29 @@ class GameState:
         lv = (self.players[p].levels if levels is None else levels)["SENSOR"]
         return self.cfg["base_sense"] + self.cfg["up_sense"] * lv + self.class_stat(cls, "sense")
 
+    def _sensed_mask(self) -> bytearray:
+        """Return mask of tiles currently inside passive mine-sense range of our vault or rovers."""
+        mask = bytearray(self.N)
+        w, h = self.W, self.H
+        sources: List[Tuple[int, int, int]] = [
+            (self.home_xy[0], self.home_xy[1], self.sense_radius("STANDARD"))
+        ]
+        for r in self.my_rovers:
+            sources.append((r.x, r.y, self.sense_radius(r.cls)))
+        for cx, cy, rad in sources:
+            if rad <= 0:
+                continue
+            r2 = rad * rad + rad
+            x0, x1 = max(0, cx - rad), min(w - 1, cx + rad)
+            y0, y1 = max(0, cy - rad), min(h - 1, cy + rad)
+            for yy in range(y0, y1 + 1):
+                dy2 = (yy - cy) * (yy - cy)
+                row = yy * w
+                for xx in range(x0, x1 + 1):
+                    if (xx - cx) * (xx - cx) + dy2 <= r2:
+                        mask[row + xx] = 1
+        return mask
+
     # ------------------------------------------------------------------ turn update
     def update_turn(
         self,
@@ -265,9 +290,17 @@ class GameState:
         if len(self.enemies) > self.enemy_seen_count_max:
             self.enemy_seen_count_max = len(self.enemies)
 
+        sensed = self._sensed_mask()
         for x, y, t, o, c in cells_raw:
             i = y * self.W + x
             was_unseen = self.last_seen[i] == -1
+            if t == "H":
+                self.mine[i] = 1
+                self.has_seen_mine = True
+            elif sensed[i] or i in self.my_at or i in self.enemy_at:
+                self.mine[i] = 0
+            if self.mine[i]:
+                t = "H"
             self.tile[i] = t
             self.ore[i] = o
             self.coins[i] = c
@@ -287,24 +320,27 @@ class GameState:
             if t == "P":
                 self.known_portal_tiles.add(i)
 
-            # Mirror static terrain (#, ~, P) and initial ore estimate to unseen symmetric cells
-            if was_unseen:
+            # Mirror static terrain (#, ~, P, H) and initial ore estimate to unseen symmetric cells
+            if was_unseen or self.mine[i]:
                 for sym_i in self.orbit_idxs(x, y):
                     if sym_i != i and self.last_seen[sym_i] == -1:
-                        if t in ("#", "~", "P"):
-                            self.tile[sym_i] = t
-                            if t == "P":
-                                self.known_portal_tiles.add(sym_i)
-                        elif t == "." and self.tile[sym_i] == "?":
-                            self.tile[sym_i] = "."
-                        if o > 0:
+                        if self.mine[i]:
+                            self.mine[sym_i] = 1
+                            self.tile[sym_i] = "H"
+                        elif was_unseen:
+                            if t in ("#", "~", "P"):
+                                self.tile[sym_i] = t
+                                if t == "P":
+                                    self.known_portal_tiles.add(sym_i)
+                            elif t == "." and self.tile[sym_i] == "?":
+                                self.tile[sym_i] = "."
+                        if was_unseen and o > 0:
                             self.sym_ore[sym_i] = o
                             self.sym_ore_cells.add(sym_i)
 
         for ax, ay, bx, by in portals_raw:
-            ia = ay * self.W + ax
-            ib = by * self.W + bx
-            self.portals_idx[ia] = ib
-            self.portals_idx[ib] = ia
-            self.known_portal_tiles.add(ia)
-            self.known_portal_tiles.add(ib)
+            for pa, pb in zip(self.orbit_idxs(ax, ay), self.orbit_idxs(bx, by)):
+                self.portals_idx[pa] = pb
+                self.portals_idx[pb] = pa
+                self.known_portal_tiles.add(pa)
+                self.known_portal_tiles.add(pb)
