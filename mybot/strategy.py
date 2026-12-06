@@ -95,7 +95,7 @@ def _pick_upgrade(
             or (behind_arm and n_std >= 3 and total_rovers >= 9)
             or (lv_weapon == 0 and total_rovers >= 10 and n_std >= 3 and active_combat)
             or (lv_weapon == 1 and total_rovers >= 15 and n_std >= 5 and active_combat and turns_left >= 58)
-            or (lv_weapon == 2 and n_std >= 6 and (active_combat or enemy_max_wpn >= 2 or enemy_max_arm >= 2) and turns_left >= 62)
+            or (lv_weapon == 2 and n_std >= 6 and (enemy_max_wpn >= 2 or enemy_max_arm >= 2) and turns_left >= 62)
         )
         if ok:
             urgency = 5.5 if behind_wpn else (3.2 if behind_arm else 1.4)
@@ -119,7 +119,7 @@ def _pick_upgrade(
             or (behind_wpn and n_std >= 3 and total_rovers >= 10)
             or (lv_armor == 0 and total_rovers >= 11 and n_std >= 4 and (missing_hp >= 100 or active_combat))
             or (lv_armor == 1 and total_rovers >= 16 and n_std >= 5 and (missing_hp >= 160 or active_combat) and turns_left >= 58)
-            or (lv_armor == 2 and n_std >= 6 and (missing_hp >= 240 or active_combat) and turns_left >= 62)
+            or (lv_armor == 2 and n_std >= 6 and (enemy_max_arm >= 2 or enemy_max_wpn >= 2) and turns_left >= 62)
         )
         if ok:
             heal_bonus = min(missing_hp, total_rovers * 35)
@@ -256,6 +256,7 @@ def _pick_spawn_class(
     ) or len(state.enemies) >= 3 or state.enemy_seen_count_max >= 5
     std_ratio = 0.44 if enemy_combat_pressure else 0.36
 
+    car_cap = min(n_miner + 2, 11)
     if home_dist is not None and n_miner >= 3:
         m_rate_v = max(1, state.mine_rate("MINER"))
         c_cap_v = max(1, state.cargo_cap("CARRIER"))
@@ -264,9 +265,9 @@ def _pick_spawn_class(
             for m in state.my_rovers
             if m.cls == "MINER" and home_dist[m.idx] < 10**8
         )
-        desired_carriers = max(2, min(14, round(need * 0.75)))
+        desired_carriers = max(2, min(car_cap, round(need * 0.75)))
     else:
-        desired_carriers = max(2, (n_miner * 2 + 1) // 3) if total >= 12 else max(1, (n_miner + 1) // 2)
+        desired_carriers = min(car_cap, max(2, (n_miner * 2 + 1) // 3) if total >= 12 else max(1, (n_miner + 1) // 2))
     if n_carrier < desired_carriers and turns_left > 35:
         return "CARRIER"
 
