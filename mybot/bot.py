@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Code Conquest bot entry point — handles stdin/stdout protocol and diagnostics."""
+"""Code Conquest v6 bot entry point — handles stdin/stdout protocol and diagnostics."""
 from __future__ import annotations
 
 import sys
-import time
 import traceback
 from typing import Dict, List, Tuple
 
@@ -104,12 +103,12 @@ def _fallback_cmds(state: GameState) -> List[str]:
                 cmds.append(f"M {home_r.id} {d_char}")
                 vault_clear = True
                 break
-    if vault_clear and len(state.my_rovers) < state.cfg["max_rovers"]:
-        bank = state.players[state.me].bank
-        for cls_name in ("STANDARD", "MINER"):
-            if bank >= state.class_cost(cls_name):
-                cmds.append(f"S {cls_name}")
-                break
+    if (
+        vault_clear
+        and len(state.my_rovers) < state.cfg.get("max_rovers", 40)
+        and state.players[state.me].bank >= state.class_cost("MINER")
+    ):
+        cmds.append("S MINER")
     return cmds
 
 
@@ -118,25 +117,19 @@ def main() -> None:
     strat = StrategyState()
     print("READY", flush=True)
     log(
-        f"Initialized player {state.me}/{state.num_players}, "
+        f"Initialized v6 player {state.me}/{state.num_players}, "
         f"vault={state.home_xy}, map={state.W}x{state.H}, max_turns={state.max_turns}"
     )
 
-    max_ms = 0.0
     while True:
         read_and_update_turn(state)
-        t0 = time.perf_counter()
         try:
             cmds = decide(state, strat)
-        except Exception as exc:
-            log(f"[turn {state.turn}] exception: {exc!r}\n{traceback.format_exc()}")
+        except Exception:
+            log(f"[turn {state.turn}] exception in decide():\n{traceback.format_exc()}")
             cmds = _fallback_cmds(state)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if elapsed_ms > max_ms:
-            max_ms = elapsed_ms
-        if elapsed_ms > 50.0:
-            log(f"[turn {state.turn}] slow turn: {elapsed_ms:.1f} ms")
-        print(f"{state.turn};" + ";".join(cmds), flush=True)
+        out = f"{state.turn};" + ";".join(cmds) if cmds else f"{state.turn};"
+        print(out, flush=True)
 
 
 if __name__ == "__main__":

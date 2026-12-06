@@ -1,4 +1,4 @@
-"""Turn-optimal pathfinding (Dijkstra/A* with oil & portals) and collision-free move resolution."""
+"""Turn-optimal seat-symmetric pathfinding and exact bounce/portal-safe move coordination (v6)."""
 from __future__ import annotations
 
 import heapq
@@ -15,12 +15,7 @@ def compute_vault_dist_map(
     mine_penalty: int = 100,
     unknown_penalty: int = 0,
 ) -> List[int]:
-    """Reverse Dijkstra from all tiles within `radius` (default deposit_range) of `vault_xy`.
-
-    Returns a list `dist[idx]` with the minimum turn-cost from `idx` to
-    reach `vault_xy`, accounting for oil (+1 turn), known portal shortcuts,
-    and optional `unknown_penalty` on '?' fog tiles. Unreachable cells have value `10**9`.
-    """
+    """Reverse Dijkstra from all tiles within `radius` (default deposit_range) of `vault_xy`."""
     INF = 10**9
     n = state.N
     dist = [INF] * n
@@ -30,27 +25,38 @@ def compute_vault_dist_map(
     known_portals = state.known_portal_tiles
     dr = state.cfg.get("deposit_range", 1) if radius is None else radius
     hx, hy = vault_xy
+    w, h = state.W, state.H
 
-    pq: List[Tuple[int, int]] = []
+    pq: List[Tuple[int, int, int]] = []
+    canon = state.canon_idx
     for dy in range(-dr, dr + 1):
         rem = dr - abs(dy)
+        ny = hy + dy
+        if not (0 <= ny < h):
+            continue
+        row = ny * w
         for dx in range(-rem, rem + 1):
-            nx, ny = hx + dx, hy + dy
-            if 0 <= nx < state.W and 0 <= ny < state.H:
-                i = ny * state.W + nx
+            nx = hx + dx
+            if 0 <= nx < w:
+                i = row + nx
                 if tile[i] != "#" and (tile[i] != "H" or allow_mines):
                     dist[i] = 0
-                    pq.append((0, i))
+                    pq.append((0, canon[i], i))
 
     heapq.heapify(pq)
+    heappop = heapq.heappop
+    heappush = heapq.heappush
     while pq:
-        d, v = heapq.heappop(pq)
+        d, _, v = heappop(pq)
         if d != dist[v]:
             continue
         t_v = tile[v]
-        step_cost = 2 if t_v == "~" else (mine_penalty if t_v == "H" else (1 + unknown_penalty if t_v == "?" else 1))
+        step_cost = (
+            2
+            if t_v == "~"
+            else (mine_penalty if t_v == "H" else (1 + unknown_penalty if t_v == "?" else 1))
+        )
 
-        # Normal step into v: invalid if v is any portal (mapped portals warp; unmapped portals warp unpredictably)
         if v not in known_portals:
             nd = d + step_cost
             for _, u in neighbors[v]:
@@ -59,9 +65,8 @@ def compute_vault_dist_map(
                     continue
                 if nd < dist[u]:
                     dist[u] = nd
-                    heapq.heappush(pq, (nd, u))
+                    heappush(pq, (nd, canon[u], u))
 
-        # Mapped portal warp into v: step onto partner(v) -> warp to v
         if v in portals_idx:
             p_enter = portals_idx[v]
             nd = d + step_cost
@@ -71,7 +76,7 @@ def compute_vault_dist_map(
                     continue
                 if nd < dist[u]:
                     dist[u] = nd
-                    heapq.heappush(pq, (nd, u))
+                    heappush(pq, (nd, canon[u], u))
 
     return dist
 
@@ -109,42 +114,49 @@ def find_best_goal(
     max_cost: Optional[int] = None,
     undecided_friendly: Optional[Set[int]] = None,
     forbidden_first: Optional[Set[int]] = None,
+    blocked_portals: Optional[Set[int]] = None,
 ) -> Optional[Tuple[int, int, str, int, int]]:
-    """Dijkstra from `start_idx` to the lowest-cost tile satisfying `goal_fn(idx)`.
+    """Seat-symmetric Dijkstra from `start_idx` to the lowest-cost tile satisfying `goal_fn(idx)`.
 
-    Returns `(turn_cost, goal_idx, first_dir, first_adj_idx, first_land_idx)` or `None`.
+    Uses SCALE=100 per turn and breaks equal-turn ties using `sym_tie` + `canon_idx`
+    so P0 and P1 expand identically toward map center instead of biasing toward (0, 0).
     """
     if goal_fn(start_idx):
         return (0, start_idx, "", start_idx, start_idx)
 
-    SCALE = 10
+    SCALE = 100
     INF = 10**9
+    n = state.N
     tile = state.tile
     neighbors = state.neighbors
     portals_idx = state.portals_idx
     known_portals = state.known_portal_tiles
     turret_danger = state.turret_danger
-    max_scaled = None if max_cost is None else max_cost * SCALE + 9
+    canon = state.canon_idx
+    sym_tie = state.sym_tie
+    max_scaled = None if max_cost is None else max_cost * SCALE + 99
 
-    dist = [INF] * state.N
+    dist = [INF] * n
     dist[start_idx] = 0
-    first_step: Dict[int, Tuple[str, int, int]] = {}
-    pq: List[Tuple[int, int]] = [(0, start_idx)]
+    first_step: List[Optional[Tuple[str, int, int]]] = [None] * n
+    pq: List[Tuple[int, int, int]] = [(0, canon[start_idx], start_idx)]
+    heappop = heapq.heappop
+    heappush = heapq.heappush
 
     while pq:
-        d, u = heapq.heappop(pq)
+        d, _, u = heappop(pq)
         if d != dist[u]:
             continue
         if max_scaled is not None and d > max_scaled:
             break
         if u != start_idx and goal_fn(u):
-            fd, fadj, fland = first_step[u]
+            fd, fadj, fland = first_step[u]  # type: ignore[misc]
             return (d // SCALE, u, fd, fadj, fland)
-        # Never route routine paths through an unmapped portal (destination is unknown)
         if u != start_idx and u in known_portals and u not in portals_idx:
             continue
 
-        is_start = (u == start_idx)
+        is_start = u == start_idx
+        u_fs = None if is_start else first_step[u]
         for d_char, adj in neighbors[u]:
             t_adj = tile[adj]
             if t_adj == "#" or (t_adj == "H" and not allow_mines):
@@ -156,6 +168,8 @@ def find_best_goal(
                     continue
 
             if adj in portals_idx:
+                if blocked_portals and adj in blocked_portals:
+                    continue
                 land = portals_idx[adj]
                 if is_start and (land in blocked or (undecided_friendly and land in undecided_friendly)):
                     continue
@@ -175,22 +189,22 @@ def find_best_goal(
             step_cost = SCALE
             if t_land == "~":
                 step_cost += SCALE
-            if t_land == "H":
+            elif t_land == "H":
                 step_cost += mine_penalty * SCALE
             if avoid_turrets and turret_danger[land]:
                 step_cost += turret_penalty * SCALE
             if danger_cells and land in danger_cells:
                 step_cost += danger_penalty * SCALE
             if is_start and undecided_friendly and adj in undecided_friendly:
-                step_cost += 1
+                step_cost += 12
 
             nd = d + step_cost
             if max_scaled is not None and nd > max_scaled:
                 continue
             if nd < dist[land]:
                 dist[land] = nd
-                first_step[land] = (d_char, adj, land) if is_start else first_step[u]
-                heapq.heappush(pq, (nd, land))
+                first_step[land] = (d_char, adj, land) if is_start else u_fs
+                heappush(pq, (nd, canon[land], land))
 
     return None
 
@@ -211,46 +225,55 @@ def find_best_scored_goal(
     max_cost: int = 20,
     undecided_friendly: Optional[Set[int]] = None,
     forbidden_first: Optional[Set[int]] = None,
+    candidates: Optional[Set[int]] = None,
+    blocked_portals: Optional[Set[int]] = None,
 ) -> Optional[Tuple[int, int, str, int, int, float]]:
-    """Bounded Dijkstra evaluating `score_fn(idx, turn_cost)` to pick the highest-ROI target.
-
-    Returns `(turn_cost, goal_idx, first_dir, first_adj_idx, first_land_idx, best_score)` or `None`.
-    """
-    SCALE = 10
+    """Seat-symmetric bounded Dijkstra evaluating `score_fn(idx, turn_cost)`."""
+    SCALE = 100
     INF = 10**9
+    n = state.N
     tile = state.tile
     neighbors = state.neighbors
     portals_idx = state.portals_idx
     known_portals = state.known_portal_tiles
     turret_danger = state.turret_danger
-    max_scaled = max_cost * SCALE + 9
+    canon = state.canon_idx
+    max_scaled = max_cost * SCALE + 99
 
-    dist = [INF] * state.N
+    dist = [INF] * n
     dist[start_idx] = 0
-    first_step: Dict[int, Tuple[str, int, int]] = {}
-    pq: List[Tuple[int, int]] = [(0, start_idx)]
+    first_step: List[Optional[Tuple[str, int, int]]] = [None] * n
+    pq: List[Tuple[int, int, int]] = [(0, canon[start_idx], start_idx)]
+    heappop = heapq.heappop
+    heappush = heapq.heappush
 
     best_score = -1e18
+    best_canon = INF
     best_res: Optional[Tuple[int, int, str, int, int, float]] = None
 
     while pq:
-        d, u = heapq.heappop(pq)
+        d, cu, u = heappop(pq)
         if d != dist[u]:
             continue
         if d > max_scaled:
             break
 
         if u != start_idx:
-            turn_cost = d // SCALE
-            sc = score_fn(u, turn_cost)
-            if sc is not None and sc > best_score:
-                best_score = sc
-                fd, fadj, fland = first_step[u]
-                best_res = (turn_cost, u, fd, fadj, fland, sc)
+            if candidates is None or u in candidates:
+                turn_cost = d // SCALE
+                sc = score_fn(u, turn_cost)
+                if sc is not None and (
+                    sc > best_score + 1e-12 or (abs(sc - best_score) <= 1e-12 and cu < best_canon)
+                ):
+                    best_score = sc
+                    best_canon = cu
+                    fd, fadj, fland = first_step[u]  # type: ignore[misc]
+                    best_res = (turn_cost, u, fd, fadj, fland, sc)
             if u in known_portals and u not in portals_idx:
                 continue
 
-        is_start = (u == start_idx)
+        is_start = u == start_idx
+        u_fs = None if is_start else first_step[u]
         for d_char, adj in neighbors[u]:
             t_adj = tile[adj]
             if t_adj == "#" or (t_adj == "H" and not allow_mines):
@@ -262,6 +285,8 @@ def find_best_scored_goal(
                     continue
 
             if adj in portals_idx:
+                if blocked_portals and adj in blocked_portals:
+                    continue
                 land = portals_idx[adj]
                 if is_start and (land in blocked or (undecided_friendly and land in undecided_friendly)):
                     continue
@@ -279,22 +304,22 @@ def find_best_scored_goal(
             step_cost = SCALE
             if t_land == "~":
                 step_cost += SCALE
-            if t_land == "H":
+            elif t_land == "H":
                 step_cost += mine_penalty * SCALE
             if avoid_turrets and turret_danger[land]:
                 step_cost += turret_penalty * SCALE
             if danger_cells and land in danger_cells:
                 step_cost += danger_penalty * SCALE
             if is_start and undecided_friendly and adj in undecided_friendly:
-                step_cost += 1
+                step_cost += 12
 
             nd = d + step_cost
             if nd > max_scaled:
                 continue
             if nd < dist[land]:
                 dist[land] = nd
-                first_step[land] = (d_char, adj, land) if is_start else first_step[u]
-                heapq.heappush(pq, (nd, land))
+                first_step[land] = (d_char, adj, land) if is_start else u_fs
+                heappush(pq, (nd, canon[land], land))
 
     return best_res
 
@@ -314,59 +339,66 @@ def astar_step(
     danger_penalty: int = 8,
     undecided_friendly: Optional[Set[int]] = None,
     forbidden_first: Optional[Set[int]] = None,
-    use_heuristic: bool = False,
+    use_heuristic: Optional[bool] = None,
+    max_cost: Optional[int] = None,
+    blocked_portals: Optional[Set[int]] = None,
 ) -> Optional[Tuple[int, str, int, int]]:
-    """Shortest-path search to a single `target_idx`.
-
-    When `use_heuristic` is False (h=0), runs exact Dijkstra (guaranteed optimal
-    across arbitrary portal chains). When True, uses corrected 1-portal Manhattan
-    without the erroneous +1 warp turn penalty.
-    Returns `(turn_cost, first_dir, first_adj_idx, first_land_idx)` or `None`.
-    """
+    """Seat-symmetric shortest-path A* / Dijkstra to `target_idx`."""
     if start_idx == target_idx:
         return (0, "", start_idx, start_idx)
 
-    SCALE = 10
+    SCALE = 100
     INF = 10**9
     W = state.W
+    n = state.N
     tx, ty = target_idx % W, target_idx // W
     tile = state.tile
     neighbors = state.neighbors
     portals_idx = state.portals_idx
     known_portals = state.known_portal_tiles
     turret_danger = state.turret_danger
-    portal_items = list(portals_idx.items()) if (use_heuristic and portals_idx) else ()
+    canon = state.canon_idx
+    if use_heuristic is None:
+        use_heuristic = len(portals_idx) <= 2
+    portal_coords = (
+        tuple((p_in % W, p_in // W, p_out % W, p_out // W) for p_in, p_out in portals_idx.items())
+        if (use_heuristic and portals_idx)
+        else ()
+    )
+    max_scaled = None if max_cost is None else max_cost * SCALE + 99
 
     def heuristic(u: int) -> int:
         if not use_heuristic:
             return 0
         ux, uy = u % W, u // W
         best = abs(ux - tx) + abs(uy - ty)
-        for p_in, p_out in portal_items:
-            px, py = p_in % W, p_in // W
-            qx, qy = p_out % W, p_out // W
-            # Stepping onto p_in warps to p_out on the same turn (no extra +1 turn)
+        for px, py, qx, qy in portal_coords:
             via_p = abs(ux - px) + abs(uy - py) + abs(qx - tx) + abs(qy - ty)
             if via_p < best:
                 best = via_p
         return best * SCALE
 
-    g_score = [INF] * state.N
+    g_score = [INF] * n
     g_score[start_idx] = 0
-    first_step: Dict[int, Tuple[str, int, int]] = {}
-    pq: List[Tuple[int, int, int]] = [(heuristic(start_idx), 0, start_idx)]
+    first_step: List[Optional[Tuple[str, int, int]]] = [None] * n
+    pq: List[Tuple[int, int, int, int]] = [(heuristic(start_idx), 0, canon[start_idx], start_idx)]
+    heappop = heapq.heappop
+    heappush = heapq.heappush
 
     while pq:
-        _, d, u = heapq.heappop(pq)
+        f_val, d, _, u = heappop(pq)
         if d != g_score[u]:
             continue
+        if max_scaled is not None and f_val > max_scaled:
+            break
         if u == target_idx:
-            fd, fadj, fland = first_step[u]
+            fd, fadj, fland = first_step[u]  # type: ignore[misc]
             return (d // SCALE, fd, fadj, fland)
         if u != start_idx and u in known_portals and u not in portals_idx:
             continue
 
-        is_start = (u == start_idx)
+        is_start = u == start_idx
+        u_fs = None if is_start else first_step[u]
         for d_char, adj in neighbors[u]:
             t_adj = tile[adj]
             if t_adj == "#" or (t_adj == "H" and not allow_mines):
@@ -378,6 +410,8 @@ def astar_step(
                     continue
 
             if adj in portals_idx:
+                if blocked_portals and adj in blocked_portals:
+                    continue
                 land = portals_idx[adj]
                 if is_start and (land in blocked or (undecided_friendly and land in undecided_friendly)):
                     continue
@@ -395,20 +429,22 @@ def astar_step(
             step_cost = SCALE
             if t_land == "~":
                 step_cost += SCALE
-            if t_land == "H":
+            elif t_land == "H":
                 step_cost += mine_penalty * SCALE
             if avoid_turrets and turret_danger[land]:
                 step_cost += turret_penalty * SCALE
             if danger_cells and land in danger_cells:
                 step_cost += danger_penalty * SCALE
             if is_start and undecided_friendly and adj in undecided_friendly:
-                step_cost += 1
+                step_cost += 12
 
             nd = d + step_cost
+            if max_scaled is not None and nd > max_scaled:
+                continue
             if nd < g_score[land]:
                 g_score[land] = nd
-                first_step[land] = (d_char, adj, land) if is_start else first_step[u]
-                heapq.heappush(pq, (nd + heuristic(land), nd, land))
+                first_step[land] = (d_char, adj, land) if is_start else u_fs
+                heappush(pq, (nd + heuristic(land), nd, canon[land], land))
 
     return None
 
@@ -416,17 +452,31 @@ def astar_step(
 class MoveCoordinator:
     """Tracks per-turn reservations and validates moves identically to engine rules."""
 
-    def __init__(self, state: GameState) -> None:
+    def __init__(
+        self,
+        state: GameState,
+        blocked_portals: Optional[Set[int]] = None,
+        bounced_avoid: Optional[Dict[int, Set[int]]] = None,
+    ) -> None:
         self.state = state
+        self.bounced_avoid: Dict[int, Set[int]] = bounced_avoid or {}
         self.enemy_cells: Set[int] = set(state.enemy_at.keys())
+        self.enemy_adj_cells: Set[int] = set(self.enemy_cells)
+        for ec in self.enemy_cells:
+            for _, nb in state.neighbors[ec]:
+                self.enemy_adj_cells.add(nb)
+
         self.reserved_end: Set[int] = set(self.enemy_cells)
         self.undecided_cells: Set[int] = {r.idx for r in state.my_rovers}
+        self.blocked_portals: Set[int] = set(blocked_portals) if blocked_portals else set()
+        for p_in, p_out in state.portals_idx.items():
+            if p_out in self.enemy_cells:
+                self.blocked_portals.add(p_in)
 
         self.commands: Dict[int, str] = {}
         self.anchored: Set[int] = set()
         self.planned_moves: Dict[int, Tuple[int, int, str, int]] = {}
         self.move_edges: Set[Tuple[int, int]] = set()
-        # Track cells where an incoming ally wants to step into `r.idx`
         self.incoming_to: Dict[int, int] = {}
 
     def release_enemy_cells(self, dead_idxs: Set[int]) -> None:
@@ -435,20 +485,22 @@ class MoveCoordinator:
             return
         self.enemy_cells.difference_update(dead_idxs)
         self.reserved_end.difference_update(dead_idxs)
+        self.enemy_adj_cells = set(self.enemy_cells)
+        for ec in self.enemy_cells:
+            for _, nb in self.state.neighbors[ec]:
+                self.enemy_adj_cells.add(nb)
 
     def forbidden_first_for(self, r: Rover) -> Optional[Set[int]]:
-        """Adjacent tiles that are moving into `r.idx` (must not head-on swap)."""
         src = self.incoming_to.get(r.idx)
-        if src is None:
+        b_set = self.bounced_avoid.get(r.id)
+        if src is None and not b_set:
             return None
-        return {src}
+        out: Set[int] = set(b_set) if b_set else set()
+        if src is not None:
+            out.add(src)
+        return out
 
     def anchor_rover(self, r: Rover, cmd: Optional[str] = None, allow_yield: bool = True) -> None:
-        """Mark rover `r` as staying on its current tile this turn.
-
-        If `cmd is None` and `allow_yield` is True and an ally already planned to
-        move into `r.idx`, try stepping `r` aside to a safe unreserved neighbor.
-        """
         if cmd is None and allow_yield and r.idx in self.reserved_end and not r.stuck:
             if self._try_yield(r):
                 return
@@ -459,7 +511,6 @@ class MoveCoordinator:
             self.commands[r.id] = cmd
 
     def _try_yield(self, r: Rover) -> bool:
-        """Step aside into a free adjacent tile when an ally already reserved `r.idx`."""
         tile = self.state.tile
         portals_idx = self.state.portals_idx
         known_portals = self.state.known_portal_tiles
@@ -473,6 +524,8 @@ class MoveCoordinator:
                 continue
             if adj in known_portals and adj not in portals_idx:
                 continue
+            if adj in self.blocked_portals:
+                continue
             land = portals_idx.get(adj, adj)
             if tile[land] in ("#", "H"):
                 continue
@@ -481,10 +534,11 @@ class MoveCoordinator:
             if land != adj and land in self.undecided_cells:
                 continue
             pen = (
-                (10 if turret_danger[land] else 0)
-                + (5 if land == self.state.home_idx else 0)
+                (50 if adj in self.undecided_cells else 0)
+                + (15 if turret_danger[land] else 0)
+                + (8 if land == self.state.home_idx else 0)
+                + (4 if adj in self.enemy_adj_cells else 0)
                 + (3 if tile[land] == "~" else 0)
-                + (1 if adj in self.undecided_cells else 0)
             )
             if best_opt is None or pen < best_opt[0]:
                 best_opt = (pen, d_char, adj, land)
@@ -552,7 +606,6 @@ class MoveCoordinator:
         avoid_turrets: bool = True,
         danger_cells: Optional[Set[int]] = None,
     ) -> Optional[int]:
-        """O(1) greedy step along precomputed `home_dist`, falling back to full search only if blocked."""
         if r.stuck:
             return None
         cur_d = home_dist[r.idx]
@@ -563,9 +616,14 @@ class MoveCoordinator:
         tile = self.state.tile
         portals_idx = self.state.portals_idx
         known_portals = self.state.known_portal_tiles
+        forb = self.bounced_avoid.get(r.id)
         best: Optional[Tuple[int, str, int, int]] = None
         for d_char, adj in self.state.neighbors[r.idx]:
+            if forb and adj in forb:
+                continue
             if tile[adj] in ("#", "H") or (adj in known_portals and adj not in portals_idx):
+                continue
+            if adj in self.blocked_portals:
                 continue
             land = portals_idx.get(adj, adj)
             if not self.is_step_available(r, adj, land, allow_mines=False):
@@ -578,11 +636,13 @@ class MoveCoordinator:
             if danger_cells and land in danger_cells:
                 continue
             deg = sum(1 for _, nb in self.state.neighbors[land] if tile[nb] not in ("#", "H"))
+            # Avoid stepping onto home_idx itself when another deposit_range tile (ld==0) is free!
             pen = (
                 ld * 100
+                + (25 if land == self.state.home_idx else 0)
                 + (15 if adj in self.undecided_cells else 0)
                 + (10 if deg <= 2 and ld > 0 else 0)
-                + (5 if self.state.tile[land] == "~" else 0)
+                + (5 if tile[land] == "~" else 0)
             )
             if best is None or pen < best[0]:
                 best = (pen, d_char, adj, land)
@@ -598,6 +658,13 @@ class MoveCoordinator:
             avoid_turrets=avoid_turrets,
             danger_cells=danger_cells,
         )
+        if res is None and danger_cells and r.hp >= 80:
+            res = self.move_along_goal(
+                r,
+                lambda i: home_dist[i] == 0,
+                avoid_turrets=avoid_turrets,
+                danger_cells=None,
+            )
         return res[0] if res is not None else None
 
     def move_along_goal(
@@ -627,6 +694,7 @@ class MoveCoordinator:
             max_cost=max_cost,
             undecided_friendly=self.undecided_cells,
             forbidden_first=self.forbidden_first_for(r),
+            blocked_portals=self.blocked_portals,
         )
         if res is None:
             return None
@@ -650,6 +718,7 @@ class MoveCoordinator:
         danger_cells: Optional[Set[int]] = None,
         danger_penalty: int = 8,
         max_cost: int = 20,
+        candidates: Optional[Set[int]] = None,
     ) -> Optional[Tuple[int, int, float]]:
         if r.stuck:
             return None
@@ -666,6 +735,8 @@ class MoveCoordinator:
             max_cost=max_cost,
             undecided_friendly=self.undecided_cells,
             forbidden_first=self.forbidden_first_for(r),
+            candidates=candidates,
+            blocked_portals=self.blocked_portals,
         )
         if res is None:
             return None
@@ -686,6 +757,7 @@ class MoveCoordinator:
         avoid_turrets: bool = True,
         danger_cells: Optional[Set[int]] = None,
         danger_penalty: int = 8,
+        max_cost: Optional[int] = None,
     ) -> Optional[int]:
         if r.stuck:
             return None
@@ -701,6 +773,8 @@ class MoveCoordinator:
             danger_penalty=danger_penalty,
             undecided_friendly=self.undecided_cells,
             forbidden_first=self.forbidden_first_for(r),
+            max_cost=max_cost,
+            blocked_portals=self.blocked_portals,
         )
         if res is None:
             return None
@@ -714,7 +788,6 @@ class MoveCoordinator:
         return None
 
     def _plan_vault_clearing_move(self) -> None:
-        """If an idle, non-anchored, unstuck rover sits on our vault, commit a move off it before simulation."""
         home_idx = self.state.home_idx
         home_r = self.state.my_at.get(home_idx)
         if (
@@ -734,11 +807,15 @@ class MoveCoordinator:
             t_adj = tile[adj]
             if t_adj in ("#", "H") or (adj in known_portals and adj not in portals_idx):
                 continue
+            if adj in self.blocked_portals:
+                continue
             land = portals_idx.get(adj, adj)
             if not self.is_step_available(home_r, adj, land, allow_mines=False):
                 continue
             pen = (
-                (20 if self.state.turret_danger[land] else 0)
+                (30 if adj in self.enemy_adj_cells else 0)
+                + (20 if self.state.turret_danger[land] else 0)
+                + (12 if adj in self.state.my_at else 0)
                 + (10 if adj in self.undecided_cells else 0)
                 + (4 if tile[land] == "~" else 0)
             )
@@ -751,14 +828,9 @@ class MoveCoordinator:
     def finalize_and_validate(
         self, home_dist: Optional[List[int]] = None
     ) -> Tuple[List[str], bool, Dict[int, int]]:
-        """Mirror engine movement rules to drop/reroute bounced moves.
-
-        Returns `(ordered_cmds, vault_clear, final_pos_by_rover_id)`.
-        """
-        # Plan vault-clearing move before anchoring and simulation so it goes through the unified pipeline
+        """Mirror engine movement rules to drop/reroute bounced moves and guarantee spawn safety."""
         self._plan_vault_clearing_move()
 
-        # Deterministic iteration over undecided rovers (no hash-order set iteration)
         for r in sorted(
             self.state.my_rovers,
             key=lambda rv: (0 if rv.idx == self.state.home_idx else 1, -rv.cargo, rv.id),
@@ -810,7 +882,6 @@ class MoveCoordinator:
 
         resolve_bounces()
 
-        # Reroute any bounced mover into a safe vacant neighbor (e.g. if an ally stayed put to mine)
         occ_now: Set[int] = set(tx) | self.enemy_cells
         portals_idx = self.state.portals_idx
         known_portals = self.state.known_portal_tiles
@@ -825,6 +896,8 @@ class MoveCoordinator:
                         continue
                     if adj in known_portals and adj not in portals_idx:
                         continue
+                    if adj in self.blocked_portals:
+                        continue
                     land = portals_idx.get(adj, adj)
                     if tile[land] in ("#", "H") or adj in occ_now or land in occ_now:
                         continue
@@ -832,7 +905,13 @@ class MoveCoordinator:
                     if j is not None and ty_moving[j] and tx[j] == r.idx:
                         continue
                     h_score = home_dist[land] if (home_dist is not None and r.cargo > 0) else 0
-                    pen = h_score * 5 + (20 if self.state.turret_danger[land] else 0) + (4 if tile[land] == "~" else 0)
+                    pen = (
+                        h_score * 5
+                        + (25 if land == self.state.home_idx else 0)
+                        + (20 if self.state.turret_danger[land] else 0)
+                        + (10 if adj in self.enemy_adj_cells else 0)
+                        + (4 if tile[land] == "~" else 0)
+                    )
                     if best_alt is None or pen < best_alt[0]:
                         best_alt = (pen, d_char, adj, land)
                 if best_alt is not None:
@@ -845,9 +924,6 @@ class MoveCoordinator:
 
         resolve_bounces()
 
-        # Portal resolution matching game.hpp step 3b:
-        # Stepping onto a mapped portal whose exit `d` is occupied keeps the rover on portal entry `c`
-        # with its move command intact.
         occ: Set[int] = set(tx) | self.enemy_cells
         for r in rovers:
             i = rover_index[r.id]
@@ -855,7 +931,6 @@ class MoveCoordinator:
             if ty_moving[i] and c in portals_idx:
                 d = portals_idx[c]
                 if d in occ:
-                    # Exit occupied: teleport fails; rover stays on portal entry `c` (command remains valid)
                     continue
                 occ.discard(c)
                 occ.add(d)
@@ -866,7 +941,23 @@ class MoveCoordinator:
             if r.id in self.planned_moves and not ty_moving[i]:
                 self.commands.pop(r.id, None)
 
-        vault_clear = self.state.home_idx not in occ
+        home_idx = self.state.home_idx
+        vault_clear = home_idx not in occ
+        if vault_clear and home_idx in all_start_occ:
+            chain_cur = home_idx
+            visited_chain: Set[int] = set()
+            while chain_cur in all_start_occ and chain_cur not in visited_chain:
+                visited_chain.add(chain_cur)
+                ci = all_start_occ[chain_cur]
+                if not ty_moving[ci]:
+                    vault_clear = False
+                    break
+                nxt = self.planned_moves[rovers[ci].id][1]
+                if nxt in self.enemy_adj_cells and chain_cur == home_idx:
+                    vault_clear = False
+                    break
+                chain_cur = nxt
+
         final_pos = {r.id: tx[rover_index[r.id]] for r in rovers}
         ordered_cmds = [self.commands[r.id] for r in rovers if r.id in self.commands]
         return ordered_cmds, vault_clear, final_pos
